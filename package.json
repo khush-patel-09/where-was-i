@@ -7,6 +7,7 @@
   "engines": { "vscode": "^1.96.0" },
   "categories": ["Other"],
   "main": "./dist/extension.js",
+  "activationEvents": ["onStartupFinished"],
   "scripts": {
     "compile": "tsc -p .",
     "watch": "tsc -watch -p .",
@@ -17,7 +18,8 @@
   "contributes": {
     "commands": [
       { "command": "whereWasI.save", "title": "Where Was I: Save My Place" },
-      { "command": "whereWasI.open", "title": "Where Was I: Open Resume Card" }
+      { "command": "whereWasI.open", "title": "Where Was I: Open Resume Card" },
+      { "command": "whereWasI.deleteAll", "title": "Where Was I: Delete All Saved Data" }
     ]
   },
   "devDependencies": {

@@ -1,9 +1,200 @@
 import * as vscode from 'vscode';
+import { randomBytes } from 'node:crypto';
+import { allowedPath, escapeHtml as html, isPlace, Place, replacePlace } from './model';
+
+interface Repository {
+  rootUri: vscode.Uri;
+  state: {
+    HEAD?: { name?: string; commit?: string };
+    workingTreeChanges: { uri: vscode.Uri }[];
+    indexChanges: { uri: vscode.Uri }[];
+    mergeChanges: { uri: vscode.Uri }[];
+  };
+}
+interface GitExtension {
+  getAPI(version: 1): {
+    repositories: Repository[];
+    state: 'uninitialized' | 'initialized';
+    onDidChangeState: vscode.Event<'uninitialized' | 'initialized'>;
+  };
+}
+const storageKey = 'places.v1';
 
 export function activate(context: vscode.ExtensionContext): void {
-  for (const command of ['whereWasI.save', 'whereWasI.open']) {
-    context.subscriptions.push(vscode.commands.registerCommand(command, () => {
-      void vscode.window.showInformationMessage('Where Was I? The resume card is coming in the next milestone.');
-    }));
+  let panel: vscode.WebviewPanel | undefined;
+  let busy = false;
+  let lastEditor = vscode.window.activeTextEditor;
+  context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(editor => {
+    if (editor) lastEditor = editor;
+  }));
+  const read = (): Place[] => {
+    const stored = context.globalState.get<unknown>(storageKey, []);
+    return Array.isArray(stored) ? stored.filter(isPlace) : [];
+  };
+
+  async function project(): Promise<vscode.WorkspaceFolder | undefined> {
+    if (vscode.env.remoteName) {
+      void vscode.window.showInformationMessage('This prototype supports local projects only.');
+      return;
+    }
+    const folders = vscode.workspace.workspaceFolders?.filter(f => f.uri.scheme === 'file') ?? [];
+    const active = vscode.window.activeTextEditor ?? lastEditor;
+    const current = active && vscode.workspace.getWorkspaceFolder(active.document.uri);
+    if (current && folders.includes(current)) return current;
+    if (folders.length === 1) return folders[0];
+    if (!folders.length) {
+      void vscode.window.showInformationMessage('Open a local project folder to save your place.');
+      return;
+    }
+    return (await vscode.window.showQuickPick(folders.map(folder => ({ label: folder.name, description: folder.uri.fsPath, folder })), { placeHolder: 'Choose a project' }))?.folder;
   }
+
+  async function git(folder: vscode.WorkspaceFolder): Promise<Repository | undefined> {
+    const extension = vscode.extensions.getExtension<GitExtension>('vscode.git');
+    if (!extension) return;
+    const api = (extension.isActive ? extension.exports : await extension.activate()).getAPI(1);
+    if (api.state === 'uninitialized') {
+      await new Promise<void>((resolve, reject) => {
+        const listener = api.onDidChangeState(state => {
+          if (state === 'initialized') { clearTimeout(timeout); listener.dispose(); resolve(); }
+        });
+        const timeout = setTimeout(() => { listener.dispose(); reject(new Error('Git is still initializing')); }, 5000);
+      });
+    }
+    return api.repositories.filter(repo => folder.uri.path === repo.rootUri.path || folder.uri.path.startsWith(repo.rootUri.path + '/'))
+      .sort((a, b) => b.rootUri.path.length - a.rootUri.path.length)[0];
+  }
+
+  function relative(folder: vscode.WorkspaceFolder, uri: vscode.Uri): string | undefined {
+    if (uri.scheme !== 'file' || !uri.path.startsWith(folder.uri.path + '/')) return;
+    const path = uri.path.slice(folder.uri.path.length + 1);
+    return allowedPath(path) ? path : undefined;
+  }
+  const branchOf = (repo?: Repository): string => repo ? repo.state.HEAD?.name ?? (repo.state.HEAD?.commit ? `detached:${repo.state.HEAD.commit}` : 'unborn') : 'no-git';
+
+  async function navigate(folder: vscode.WorkspaceFolder, path: string, line = 0, character = 0): Promise<void> {
+    if (!allowedPath(path)) return;
+    try {
+      const uri = vscode.Uri.joinPath(folder.uri, path);
+      const document = await vscode.workspace.openTextDocument(uri);
+      const position = document.validatePosition(new vscode.Position(line, character));
+      await vscode.window.showTextDocument(document, { selection: new vscode.Range(position, position), preview: false });
+    } catch {
+      void vscode.window.showWarningMessage(`Cannot open ${path}. It may have moved, been deleted, or become inaccessible.`);
+    }
+  }
+
+  async function save(folder?: vscode.WorkspaceFolder, edit?: Place): Promise<void> {
+    folder ??= await project();
+    if (!folder) return;
+    const repo = await git(folder);
+    const branch = branchOf(repo);
+    if (edit && edit.branch !== branch) {
+      void vscode.window.showWarningMessage('The branch changed. Open the current card before editing its note.');
+      return;
+    }
+    const previous = read().find(p => p.project === folder!.uri.toString() && p.branch === branch);
+    const editor = vscode.window.activeTextEditor ?? lastEditor;
+    const path = editor && relative(folder, editor.document.uri);
+    const location = path && editor ? { path, line: editor.selection.active.line, character: editor.selection.active.character } : undefined;
+    const note = await vscode.window.showInputBox({
+      title: edit ? 'Edit your goal' : 'Save my place',
+      prompt: 'Optional one-line goal, stored on this computer. Do not include passwords or API keys.',
+      value: previous?.note ?? '',
+      validateInput: value => value.length > 500 ? 'Keep your note under 500 characters.' : undefined
+    });
+    if (note === undefined) return;
+    if (branchOf(await git(folder)) !== branch) {
+      void vscode.window.showWarningMessage('The branch changed while saving. Please save again.');
+      return;
+    }
+    const changedFiles = [...new Set([...(repo?.state.workingTreeChanges ?? []), ...(repo?.state.indexChanges ?? []), ...(repo?.state.mergeChanges ?? [])]
+      .map(change => relative(folder!, change.uri)).filter((p): p is string => p !== undefined))];
+    const place: Place = edit ? { ...edit, note: note.trim(), savedAt: new Date().toISOString() } : {
+      project: folder.uri.toString(), branch, note: note.trim(), savedAt: new Date().toISOString(), location, changedFiles
+    };
+    await context.globalState.update(storageKey, replacePlace(read(), place));
+    render(folder, place);
+  }
+
+  function render(folder: vscode.WorkspaceFolder, place?: Place): void {
+    panel?.dispose();
+    const card = vscode.window.createWebviewPanel('whereWasI.resume', 'Where Was I?', vscode.ViewColumn.Beside, { enableScripts: true, localResourceRoots: [] });
+    panel = card;
+    card.onDidDispose(() => { if (panel === card) panel = undefined; });
+    const nonce = randomBytes(16).toString('hex');
+    const button = (action: string, label: string): string => `<button data-action="${action}">${html(label)}</button>`;
+    card.webview.html = `<!doctype html><html lang="en"><head><meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';">
+      <style nonce="${nonce}">
+        body{font-family:var(--vscode-font-family);color:var(--vscode-foreground);padding:24px;max-width:650px;margin:auto}
+        h1{font-size:26px;margin-bottom:6px}h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;margin:24px 0 8px;color:var(--vscode-descriptionForeground)}
+        p{line-height:1.5;overflow-wrap:anywhere}.meta{color:var(--vscode-descriptionForeground);font-size:12px}
+        button{cursor:pointer;border:1px solid var(--vscode-button-border,transparent);border-radius:4px;padding:8px 12px;margin:4px 4px 4px 0;background:var(--vscode-button-background);color:var(--vscode-button-foreground)}
+        button:hover{background:var(--vscode-button-hoverBackground)}button:focus-visible{outline:2px solid var(--vscode-focusBorder);outline-offset:2px}
+        .file{display:block;text-align:left;background:transparent;color:var(--vscode-textLink-foreground);overflow-wrap:anywhere;max-width:100%}
+        .files{max-height:180px;overflow:auto}footer{margin-top:24px;border-top:1px solid var(--vscode-panel-border);padding-top:12px}
+      </style></head><body><p class="meta">${html(folder.name)} · YOUR LOCAL CHECKPOINT</p><h1>Where was I?</h1>
+      ${place ? `<p class="meta">${html(place.branch === 'no-git' ? 'No Git repository' : place.branch)}</p>
+        ${place.note ? `<h2>My goal</h2><p>${html(place.note)}</p>` : ''}
+        ${place.location ? `<h2>Where I stopped</h2><button class="file" data-action="resume">${html(place.location.path)} : ${place.location.line + 1}</button><p class="meta">Cursor position when saved</p>` : ''}
+        ${place.changedFiles.length ? `<h2>Unfinished work</h2><p class="meta">${place.changedFiles.length} changed files when saved</p><div class="files">${place.changedFiles.map((file, index) => `<button class="file" data-action="file" data-index="${index}">${html(file)}</button>`).join('')}</div>` : ''}
+        <footer><p class="meta">Saved at ${html(new Date(place.savedAt).toLocaleString())}</p>${place.location ? button('resume', 'Take me there') : ''}${button('edit', 'Edit note')}${button('save', 'Save my place')}${button('done', 'Mark done')}${button('dismiss', 'Dismiss')}</footer>` :
+        `<p>Leave a short note and a file position for the next time you return.</p><p>Save your place while editing. Your checkpoint stays on this computer, separately for each project and branch.</p>${button('save', 'Save my place')}`}
+      <script nonce="${nonce}">const vscode = acquireVsCodeApi();document.addEventListener('click', event => {const button = event.target.closest('button');if(button) vscode.postMessage({action:button.dataset.action,index:Number(button.dataset.index)});});</script>
+      </body></html>`;
+    card.webview.onDidReceiveMessage((message: unknown) => {
+      if (!message || typeof message !== 'object' || !('action' in message)) return;
+      const { action, index } = message as { action: unknown; index: unknown };
+      void run(async () => {
+        if (action === 'dismiss') card.dispose();
+        if (action === 'save') await save(folder);
+        if (action === 'edit' && place) await save(folder, place);
+        if ((action === 'resume' || action === 'file') && place) {
+          if (branchOf(await git(folder)) !== place.branch) {
+            void vscode.window.showWarningMessage('This card belongs to a different branch. Switch back or open the current card.');
+            return;
+          }
+          if (action === 'resume' && place.location) await navigate(folder, place.location.path, place.location.line, place.location.character);
+          if (action === 'file' && typeof index === 'number' && Number.isInteger(index) && place.changedFiles[index]) await navigate(folder, place.changedFiles[index]);
+        }
+        if (action === 'done' && place) {
+          await context.globalState.update(storageKey, read().filter(p => p.project !== place.project || p.branch !== place.branch));
+          render(folder);
+        }
+      });
+    });
+  }
+
+  async function run(action: () => Promise<void>): Promise<void> {
+    if (busy) return;
+    busy = true;
+    try { await action(); } catch {
+      void vscode.window.showErrorMessage('Where Was I could not complete that action. Please try again.');
+    } finally { busy = false; }
+  }
+  context.subscriptions.push(
+    vscode.commands.registerCommand('whereWasI.save', () => run(() => save())),
+    vscode.commands.registerCommand('whereWasI.open', () => run(async () => {
+      const folder = await project();
+      if (!folder) return;
+      const branch = branchOf(await git(folder));
+      render(folder, read().find(p => p.project === folder.uri.toString() && p.branch === branch));
+    })),
+    vscode.commands.registerCommand('whereWasI.deleteAll', () => run(async () => {
+      const confirmation = await vscode.window.showWarningMessage('Delete all saved places from every project in this VS Code profile?', { modal: true }, 'Delete all');
+      if (confirmation !== 'Delete all') return;
+      await context.globalState.update(storageKey, undefined);
+      panel?.dispose();
+      void vscode.window.showInformationMessage('All saved places deleted.');
+    })),
+    { dispose: () => panel?.dispose() }
+  );
+  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 10);
+  status.text = '$(bookmark) Save my place';
+  status.tooltip = 'Where Was I: save a note and your current position';
+  status.command = 'whereWasI.save';
+  status.show();
+  context.subscriptions.push(status);
 }
