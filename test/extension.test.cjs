@@ -26,10 +26,16 @@ test('manual save survives reactivation, separates branches, navigates, and dele
     extensions: { getExtension: () => gitAvailable ? ({ isActive: true, exports: { getAPI: () => ({ state: 'initialized', repositories: [repo] }) } }) : undefined },
     commands: { registerCommand: (name, handler) => { commands.set(name, handler); return disposable; } },
     workspace: {
+      getConfiguration: () => ({ get: (_key, fallback) => fallback }),
+      onDidChangeTextDocument: () => disposable,
+      onDidSaveTextDocument: () => disposable,
+      onDidChangeConfiguration: () => disposable,
+      onDidChangeWorkspaceFolders: () => disposable,
       workspaceFolders: [folder], getWorkspaceFolder: () => folder,
       openTextDocument: async target => { if (missingFile) throw new Error('Missing'); opened.push(target.path); return { validatePosition: p => p }; }
     },
     window: {
+      onDidChangeWindowState: () => disposable,
       activeTextEditor: { document: { uri: uri('/project/src/main.ts') }, selection: { active: new Position(8, 3) } },
       onDidChangeActiveTextEditor: callback => { editorListener = callback; return disposable; },
       showInputBox: async () => note,
@@ -52,7 +58,7 @@ test('manual save survives reactivation, separates branches, navigates, and dele
     get: (key, fallback) => data.has(key) ? structuredClone(data.get(key)) : fallback,
     update: async (key, value) => value === undefined ? data.delete(key) : data.set(key, structuredClone(value))
   } });
-  activate(context());
+  await activate(context());
   await commands.get('whereWasI.open')();
   assert.match(panels.at(-1).webview.html, /Leave a short note/);
   await commands.get('whereWasI.save')();
@@ -63,7 +69,7 @@ test('manual save survives reactivation, separates branches, navigates, and dele
   assert.match(panels.at(-1).webview.html, /Finish &lt;parser&gt;/);
   assert.doesNotMatch(JSON.stringify(data.get('places.v1')), /\.env/);
 
-  activate(context());
+  await activate(context());
   await commands.get('whereWasI.open')();
   assert.match(panels.at(-1).webview.html, /Finish &lt;parser&gt;/);
   panels.at(-1).receive({ action: 'resume' });

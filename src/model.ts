@@ -3,6 +3,8 @@ export interface Place {
   branch: string;
   note: string;
   savedAt: string;
+  source?: 'manual' | 'auto';
+  locationKind?: 'cursor' | 'edit';
   location?: { path: string; line: number; character: number };
   changedFiles: string[];
 }
@@ -27,6 +29,8 @@ export function isPlace(value: unknown): value is Place {
   const p = value as Place;
   return typeof p.project === 'string' && typeof p.branch === 'string' && typeof p.note === 'string' &&
     typeof p.savedAt === 'string' && Number.isFinite(Date.parse(p.savedAt)) &&
+    (p.source === undefined || p.source === 'manual' || p.source === 'auto') &&
+    (p.locationKind === undefined || p.locationKind === 'cursor' || p.locationKind === 'edit') &&
     Array.isArray(p.changedFiles) && p.changedFiles.every(f => typeof f === 'string' && allowedPath(f)) &&
     (p.location === undefined || (!!p.location && typeof p.location.path === 'string' && allowedPath(p.location.path) &&
       Number.isSafeInteger(p.location.line) && p.location.line >= 0 &&

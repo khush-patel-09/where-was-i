@@ -19,10 +19,21 @@ interface GitExtension {
   };
 }
 const storageKey = 'places.v1';
+let shutdown: (() => Promise<void>) | undefined;
 
-export function activate(context: vscode.ExtensionContext): void {
+export async function deactivate(): Promise<void> { await shutdown?.(); }
+
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
   let panel: vscode.WebviewPanel | undefined;
-  let busy = false;
+  let queue = Promise.resolve();
+  let stopped = false;
+  let autoErrorShown = false;
+  const repositories = new Map<string, Repository | undefined>();
+  const lastEdits = new Map<string, NonNullable<Place['location']>>();
+  const pending = new Map<string, { folder: vscode.WorkspaceFolder; place: Place }>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const keyOf = (project: string, branch: string): string => JSON.stringify([project, branch]);
+  const autoEnabled = (folder: vscode.WorkspaceFolder): boolean => vscode.workspace.getConfiguration('whereWasI', folder.uri).get('autoSave', true);
   let lastEditor = vscode.window.activeTextEditor;
   context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(editor => {
     if (editor) lastEditor = editor;
@@ -51,7 +62,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   async function git(folder: vscode.WorkspaceFolder): Promise<Repository | undefined> {
     const extension = vscode.extensions.getExtension<GitExtension>('vscode.git');
-    if (!extension) return;
+    if (!extension) { repositories.set(folder.uri.toString(), undefined); return; }
     const api = (extension.isActive ? extension.exports : await extension.activate()).getAPI(1);
     if (api.state === 'uninitialized') {
       await new Promise<void>((resolve, reject) => {
@@ -61,8 +72,10 @@ export function activate(context: vscode.ExtensionContext): void {
         const timeout = setTimeout(() => { listener.dispose(); reject(new Error('Git is still initializing')); }, 5000);
       });
     }
-    return api.repositories.filter(repo => folder.uri.path === repo.rootUri.path || folder.uri.path.startsWith(repo.rootUri.path + '/'))
+    const repo = api.repositories.filter(repo => folder.uri.path === repo.rootUri.path || folder.uri.path.startsWith(repo.rootUri.path + '/'))
       .sort((a, b) => b.rootUri.path.length - a.rootUri.path.length)[0];
+    repositories.set(folder.uri.toString(), repo);
+    return repo;
   }
 
   function relative(folder: vscode.WorkspaceFolder, uri: vscode.Uri): string | undefined {
@@ -71,6 +84,64 @@ export function activate(context: vscode.ExtensionContext): void {
     return allowedPath(path) ? path : undefined;
   }
   const branchOf = (repo?: Repository): string => repo ? repo.state.HEAD?.name ?? (repo.state.HEAD?.commit ? `detached:${repo.state.HEAD.commit}` : 'unborn') : 'no-git';
+
+  function changedFiles(folder: vscode.WorkspaceFolder, repo?: Repository): string[] {
+    return [...new Set([...(repo?.state.workingTreeChanges ?? []), ...(repo?.state.indexChanges ?? []), ...(repo?.state.mergeChanges ?? [])]
+      .map(change => relative(folder, change.uri)).filter((p): p is string => p !== undefined))];
+  }
+
+  function clearPending(project?: string, branch?: string): void {
+    for (const [key, item] of pending) {
+      if (!project || (item.place.project === project && (branch === undefined || item.place.branch === branch))) pending.delete(key);
+    }
+    if (!pending.size && timer) { clearTimeout(timer); timer = undefined; }
+  }
+
+  async function flush(): Promise<void> {
+    if (timer) { clearTimeout(timer); timer = undefined; }
+    await Promise.all([...pending].map(([key, item]) => run(async () => {
+      if (pending.get(key) !== item) return;
+      if (!autoEnabled(item.folder)) { pending.delete(key); return; }
+      const repo = await git(item.folder);
+      if (branchOf(repo) !== item.place.branch) { pending.delete(key); return; }
+      const previous = read().find(p => p.project === item.place.project && p.branch === item.place.branch);
+      const place = { ...item.place, note: previous?.note ?? '', changedFiles: changedFiles(item.folder, repo) };
+      await context.globalState.update(storageKey, replacePlace(read(), place));
+      if (pending.get(key) === item) pending.delete(key);
+    }, true)));
+  }
+
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeTextDocument(event => {
+      if (stopped || vscode.env.remoteName || !event.contentChanges.length) return;
+      const folder = vscode.workspace.getWorkspaceFolder(event.document.uri);
+      if (!folder || !repositories.has(folder.uri.toString())) return;
+      const path = relative(folder, event.document.uri);
+      // Only track edits in the active editor, not disk reloads in background tabs.
+      if (!path || vscode.window.activeTextEditor?.document.uri.toString() !== event.document.uri.toString()) return;
+      const repo = repositories.get(folder.uri.toString());
+      const branch = branchOf(repo);
+      const key = keyOf(folder.uri.toString(), branch);
+      const change = event.contentChanges[event.contentChanges.length - 1];
+      const location = { path, line: change.range.start.line, character: change.range.start.character };
+      lastEdits.set(key, location);
+      if (!autoEnabled(folder)) return;
+      pending.set(key, { folder, place: { project: folder.uri.toString(), branch, note: '', savedAt: new Date().toISOString(), source: 'auto', locationKind: 'edit', location, changedFiles: [] } });
+      // A fixed batch window also saves during continuous typing.
+      timer ??= setTimeout(() => { timer = undefined; void flush(); }, 1500);
+    }),
+    vscode.workspace.onDidSaveTextDocument(() => { void flush(); }),
+    vscode.window.onDidChangeWindowState(state => { if (!state.focused) void flush(); }),
+    vscode.workspace.onDidChangeConfiguration(event => {
+      if (event.affectsConfiguration('whereWasI.autoSave')) {
+        for (const [key, item] of pending) if (!autoEnabled(item.folder)) pending.delete(key);
+      }
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(event => {
+      for (const folder of event.removed) { clearPending(folder.uri.toString()); repositories.delete(folder.uri.toString()); }
+      for (const folder of event.added) if (folder.uri.scheme === 'file' && !vscode.env.remoteName) void run(async () => { await git(folder); }, true);
+    })
+  );
 
   async function navigate(folder: vscode.WorkspaceFolder, path: string, line = 0, character = 0): Promise<void> {
     if (!allowedPath(path)) return;
@@ -96,7 +167,8 @@ export function activate(context: vscode.ExtensionContext): void {
     const previous = read().find(p => p.project === folder!.uri.toString() && p.branch === branch);
     const editor = vscode.window.activeTextEditor ?? lastEditor;
     const path = editor && relative(folder, editor.document.uri);
-    const location = path && editor ? { path, line: editor.selection.active.line, character: editor.selection.active.character } : undefined;
+    const lastEdit = lastEdits.get(keyOf(folder.uri.toString(), branch));
+    const location = lastEdit ?? (path && editor ? { path, line: editor.selection.active.line, character: editor.selection.active.character } : undefined);
     const note = await vscode.window.showInputBox({
       title: edit ? 'Edit your goal' : 'Save my place',
       prompt: 'Optional one-line goal, stored on this computer. Do not include passwords or API keys.',
@@ -108,10 +180,9 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.window.showWarningMessage('The branch changed while saving. Please save again.');
       return;
     }
-    const changedFiles = [...new Set([...(repo?.state.workingTreeChanges ?? []), ...(repo?.state.indexChanges ?? []), ...(repo?.state.mergeChanges ?? [])]
-      .map(change => relative(folder!, change.uri)).filter((p): p is string => p !== undefined))];
     const place: Place = edit ? { ...edit, note: note.trim(), savedAt: new Date().toISOString() } : {
-      project: folder.uri.toString(), branch, note: note.trim(), savedAt: new Date().toISOString(), location, changedFiles
+      project: folder.uri.toString(), branch, note: note.trim(), savedAt: new Date().toISOString(), location,
+      changedFiles: changedFiles(folder, repo), source: 'manual', locationKind: lastEdit ? 'edit' : 'cursor'
     };
     await context.globalState.update(storageKey, replacePlace(read(), place));
     render(folder, place);
@@ -138,7 +209,7 @@ export function activate(context: vscode.ExtensionContext): void {
       </style></head><body><p class="meta">${html(folder.name)} · YOUR LOCAL CHECKPOINT</p><h1>Where was I?</h1>
       ${place ? `<p class="meta">${html(place.branch === 'no-git' ? 'No Git repository' : place.branch)}</p>
         ${place.note ? `<h2>My goal</h2><p>${html(place.note)}</p>` : ''}
-        ${place.location ? `<h2>Where I stopped</h2><button class="file" data-action="resume">${html(place.location.path)} : ${place.location.line + 1}</button><p class="meta">Cursor position when saved</p>` : ''}
+        ${place.location ? `<h2>Where I stopped</h2><button class="file" data-action="resume">${html(place.location.path)} : ${place.location.line + 1}</button><p class="meta">${place.locationKind === 'edit' ? 'Last edit location' : 'Cursor position when saved'}</p>` : ''}
         ${place.changedFiles.length ? `<h2>Unfinished work</h2><p class="meta">${place.changedFiles.length} changed files when saved</p><div class="files">${place.changedFiles.map((file, index) => `<button class="file" data-action="file" data-index="${index}">${html(file)}</button>`).join('')}</div>` : ''}
         <footer><p class="meta">Saved at ${html(new Date(place.savedAt).toLocaleString())}</p>${place.location ? button('resume', 'Take me there') : ''}${button('edit', 'Edit note')}${button('save', 'Save my place')}${button('done', 'Mark done')}${button('dismiss', 'Dismiss')}</footer>` :
         `<p>Leave a short note and a file position for the next time you return.</p><p>Save your place while editing. Your checkpoint stays on this computer, separately for each project and branch.</p>${button('save', 'Save my place')}`}
@@ -160,6 +231,8 @@ export function activate(context: vscode.ExtensionContext): void {
           if (action === 'file' && typeof index === 'number' && Number.isInteger(index) && place.changedFiles[index]) await navigate(folder, place.changedFiles[index]);
         }
         if (action === 'done' && place) {
+          clearPending(place.project, place.branch);
+          lastEdits.delete(keyOf(place.project, place.branch));
           await context.globalState.update(storageKey, read().filter(p => p.project !== place.project || p.branch !== place.branch));
           render(folder);
         }
@@ -167,12 +240,15 @@ export function activate(context: vscode.ExtensionContext): void {
     });
   }
 
-  async function run(action: () => Promise<void>): Promise<void> {
-    if (busy) return;
-    busy = true;
-    try { await action(); } catch {
-      void vscode.window.showErrorMessage('Where Was I could not complete that action. Please try again.');
-    } finally { busy = false; }
+  function run(action: () => Promise<void>, background = false): Promise<void> {
+    queue = queue.then(action).catch(() => {
+      if (!background) void vscode.window.showErrorMessage('Where Was I could not complete that action. Please try again.');
+      else if (!autoErrorShown) {
+        autoErrorShown = true;
+        void vscode.window.showWarningMessage('Where Was I could not save automatically. Try Save My Place to keep your checkpoint.');
+      }
+    });
+    return queue;
   }
   context.subscriptions.push(
     vscode.commands.registerCommand('whereWasI.save', () => run(() => save())),
@@ -185,6 +261,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('whereWasI.deleteAll', () => run(async () => {
       const confirmation = await vscode.window.showWarningMessage('Delete all saved places from every project in this VS Code profile?', { modal: true }, 'Delete all');
       if (confirmation !== 'Delete all') return;
+      clearPending();
+      lastEdits.clear();
       await context.globalState.update(storageKey, undefined);
       panel?.dispose();
       void vscode.window.showInformationMessage('All saved places deleted.');
@@ -197,4 +275,11 @@ export function activate(context: vscode.ExtensionContext): void {
   status.command = 'whereWasI.save';
   status.show();
   context.subscriptions.push(status);
+  shutdown = async () => { stopped = true; await flush(); await queue; };
+  context.subscriptions.push({ dispose: () => { stopped = true; if (timer) clearTimeout(timer); } });
+  if (!vscode.env.remoteName) {
+    await run(async () => {
+      for (const folder of vscode.workspace.workspaceFolders ?? []) if (folder.uri.scheme === 'file') await git(folder);
+    }, true);
+  }
 }

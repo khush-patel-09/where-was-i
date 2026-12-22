@@ -16,6 +16,12 @@
     "vscode:prepublish": "npm run compile"
   },
   "contributes": {
+    "configuration": {
+      "title": "Where Was I?",
+      "properties": {
+        "whereWasI.autoSave": { "type": "boolean", "default": true, "description": "Automatically save your last edit location while working." }
+      }
+    },
     "commands": [
       { "command": "whereWasI.save", "title": "Where Was I: Save My Place" },
       { "command": "whereWasI.open", "title": "Where Was I: Open Resume Card" },
