@@ -31,7 +31,8 @@ The card supports editing the note, dismissing it, and marking that checkpoint d
 
 - Autosave records the last edit location in the active editor, batching updates about every 1.5 seconds. Saving a document or leaving the window flushes pending edits; normal extension shutdown attempts a final flush. Your manual note is preserved. Disable this with `whereWasI.autoSave`.
 - Manual saves use your last edit location in the current branch, falling back to the cursor if no edit has been observed. This does not save unsaved document contents. A crash can lose edits since the last completed checkpoint.
-- Break detection, history, failure capture, and AI are upcoming milestones.
+- On reopening a project after a break, the saved card appears automatically. `whereWasI.breakMinutes` defaults to 120; use 0 for a quick smoke test. Disable automatic cards with `whereWasI.autoShow`. Recent activity is recorded separately so reopening a project briefly does not repeatedly show an old checkpoint.
+- History, failure capture, and AI are upcoming milestones.
 - Snapshots contain the note, project/branch identifiers, changed-file paths, cursor coordinates, and timestamp. No source contents or terminal output are collected. Do not enter secrets in notes; arbitrary secrets in user text cannot be reliably detected.
 - Environment files and common credential paths are excluded. Custom exclusions are still planned.
 - Data uses VS Code extension global state, scoped to the current profile; no keys are enrolled in Settings Sync. No network calls, telemetry, or AI requests are made.

@@ -14,7 +14,7 @@ exports.host = function host(data = new Map()) {
   const messages = [];
   const inputs = [];
   const config = new Map();
-  const events = Object.fromEntries(['edit', 'save', 'focus', 'config', 'folders', 'editor'].map(name => [name, event()]));
+  const events = Object.fromEntries(['edit', 'save', 'focus', 'config', 'folders', 'editor', 'selection'].map(name => [name, event()]));
   const uri = path => ({ scheme: 'file', path, fsPath: path, toString: () => `file://${path}` });
   const folder = { name: 'Project', uri: uri('/project') };
   const repo = { rootUri: folder.uri, state: { HEAD: { name: 'main' }, workingTreeChanges: [], indexChanges: [], mergeChanges: [] } };
@@ -44,6 +44,7 @@ exports.host = function host(data = new Map()) {
       activeTextEditor: { document: { uri: uri('/project/src/app.ts') }, selection: { active: new Position(3, 2) } },
       onDidChangeActiveTextEditor: events.editor.subscribe,
       onDidChangeWindowState: events.focus.subscribe,
+      onDidChangeTextEditorSelection: events.selection.subscribe,
       showInputBox: async () => inputs.shift(),
       showQuickPick: async items => items[0],
       showWarningMessage: async message => { messages.push(message); return inputs.shift(); },

@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
-import { allowedPath, escapeHtml as html, isPlace, Place, replacePlace } from './model';
+import { allowedPath, escapeHtml as html, isPlace, Place, replacePlace, shouldShowOnReturn } from './model';
 
 interface Repository {
   rootUri: vscode.Uri;
@@ -19,6 +19,7 @@ interface GitExtension {
   };
 }
 const storageKey = 'places.v1';
+const activityKey = 'activity.v1';
 let shutdown: (() => Promise<void>) | undefined;
 
 export async function deactivate(): Promise<void> { await shutdown?.(); }
@@ -32,6 +33,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const lastEdits = new Map<string, NonNullable<Place['location']>>();
   const pending = new Map<string, { folder: vscode.WorkspaceFolder; place: Place }>();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let activityTimer: ReturnType<typeof setTimeout> | undefined;
+  const storedActivity = context.globalState.get<unknown>(activityKey, {});
+  const activity: Record<string, number> = Object.fromEntries(
+    Object.entries(storedActivity && typeof storedActivity === 'object' ? storedActivity : {})
+      .filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]))
+  );
+  const initialActivity = { ...activity };
+  let activityDirty = false;
   const keyOf = (project: string, branch: string): string => JSON.stringify([project, branch]);
   const autoEnabled = (folder: vscode.WorkspaceFolder): boolean => vscode.workspace.getConfiguration('whereWasI', folder.uri).get('autoSave', true);
   let lastEditor = vscode.window.activeTextEditor;
@@ -42,6 +51,29 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const stored = context.globalState.get<unknown>(storageKey, []);
     return Array.isArray(stored) ? stored.filter(isPlace) : [];
   };
+
+  async function persistActivity(): Promise<void> {
+    if (activityTimer) { clearTimeout(activityTimer); activityTimer = undefined; }
+    if (!activityDirty) return;
+    activityDirty = false;
+    try { await context.globalState.update(activityKey, { ...activity }); }
+    catch (error) { activityDirty = true; throw error; }
+  }
+
+  function touch(folder?: vscode.WorkspaceFolder, branch?: string): void {
+    if (stopped || vscode.env.remoteName) return;
+    if (!folder) {
+      const editor = vscode.window.activeTextEditor ?? lastEditor;
+      folder = editor && vscode.workspace.getWorkspaceFolder(editor.document.uri);
+    }
+    if (!folder || !repositories.has(folder.uri.toString())) return;
+    branch ??= branchOf(repositories.get(folder.uri.toString()));
+    const key = keyOf(folder.uri.toString(), branch);
+    if (!pending.has(key) && !read().some(p => p.project === folder!.uri.toString() && p.branch === branch)) return;
+    activity[key] = Date.now();
+    activityDirty = true;
+    activityTimer ??= setTimeout(() => { activityTimer = undefined; void run(persistActivity, true); }, 30_000);
+  }
 
   async function project(): Promise<vscode.WorkspaceFolder | undefined> {
     if (vscode.env.remoteName) {
@@ -125,13 +157,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const change = event.contentChanges[event.contentChanges.length - 1];
       const location = { path, line: change.range.start.line, character: change.range.start.character };
       lastEdits.set(key, location);
+      touch(folder, branch);
       if (!autoEnabled(folder)) return;
       pending.set(key, { folder, place: { project: folder.uri.toString(), branch, note: '', savedAt: new Date().toISOString(), source: 'auto', locationKind: 'edit', location, changedFiles: [] } });
+      touch(folder, branch);
       // A fixed batch window also saves during continuous typing.
       timer ??= setTimeout(() => { timer = undefined; void flush(); }, 1500);
     }),
     vscode.workspace.onDidSaveTextDocument(() => { void flush(); }),
-    vscode.window.onDidChangeWindowState(state => { if (!state.focused) void flush(); }),
+    vscode.window.onDidChangeWindowState(state => {
+      touch();
+      if (!state.focused) { void flush(); void run(persistActivity, true); }
+    }),
+    vscode.window.onDidChangeTextEditorSelection(() => touch()),
     vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration('whereWasI.autoSave')) {
         for (const [key, item] of pending) if (!autoEnabled(item.folder)) pending.delete(key);
@@ -185,6 +223,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       changedFiles: changedFiles(folder, repo), source: 'manual', locationKind: lastEdit ? 'edit' : 'cursor'
     };
     await context.globalState.update(storageKey, replacePlace(read(), place));
+    touch(folder, branch);
     render(folder, place);
   }
 
@@ -233,7 +272,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         if (action === 'done' && place) {
           clearPending(place.project, place.branch);
           lastEdits.delete(keyOf(place.project, place.branch));
+          delete activity[keyOf(place.project, place.branch)];
+          activityDirty = true;
           await context.globalState.update(storageKey, read().filter(p => p.project !== place.project || p.branch !== place.branch));
+          await persistActivity();
           render(folder);
         }
       });
@@ -257,6 +299,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (!folder) return;
       const branch = branchOf(await git(folder));
       render(folder, read().find(p => p.project === folder.uri.toString() && p.branch === branch));
+      touch(folder, branch);
     })),
     vscode.commands.registerCommand('whereWasI.deleteAll', () => run(async () => {
       const confirmation = await vscode.window.showWarningMessage('Delete all saved places from every project in this VS Code profile?', { modal: true }, 'Delete all');
@@ -264,6 +307,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       clearPending();
       lastEdits.clear();
       await context.globalState.update(storageKey, undefined);
+      for (const key of Object.keys(activity)) delete activity[key];
+      activityDirty = false;
+      if (activityTimer) { clearTimeout(activityTimer); activityTimer = undefined; }
+      await context.globalState.update(activityKey, undefined);
       panel?.dispose();
       void vscode.window.showInformationMessage('All saved places deleted.');
     })),
@@ -275,11 +322,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   status.command = 'whereWasI.save';
   status.show();
   context.subscriptions.push(status);
-  shutdown = async () => { stopped = true; await flush(); await queue; };
-  context.subscriptions.push({ dispose: () => { stopped = true; if (timer) clearTimeout(timer); } });
+  shutdown = async () => { stopped = true; await flush(); await run(persistActivity, true); await queue; };
+  context.subscriptions.push({ dispose: () => { stopped = true; if (timer) clearTimeout(timer); if (activityTimer) clearTimeout(activityTimer); } });
   if (!vscode.env.remoteName) {
     await run(async () => {
-      for (const folder of vscode.workspace.workspaceFolders ?? []) if (folder.uri.scheme === 'file') await git(folder);
+      const candidates: { folder: vscode.WorkspaceFolder; place: Place }[] = [];
+      for (const folder of vscode.workspace.workspaceFolders ?? []) {
+        if (folder.uri.scheme !== 'file') continue;
+        const branch = branchOf(await git(folder));
+        const place = read().find(p => p.project === folder.uri.toString() && p.branch === branch);
+        const config = vscode.workspace.getConfiguration('whereWasI', folder.uri);
+        if (place && config.get('autoShow', true) && shouldShowOnReturn(place.savedAt, initialActivity[keyOf(place.project, branch)], Date.now(), config.get('breakMinutes', 120))) candidates.push({ folder, place });
+        touch(folder, branch);
+      }
+      const activeFolder = lastEditor && vscode.workspace.getWorkspaceFolder(lastEditor.document.uri);
+      const candidate = candidates.find(c => c.folder.uri.toString() === activeFolder?.uri.toString()) ?? candidates.sort((a, b) => Date.parse(b.place.savedAt) - Date.parse(a.place.savedAt))[0];
+      if (candidate) render(candidate.folder, candidate.place);
+      await persistActivity();
     }, true);
   }
 }

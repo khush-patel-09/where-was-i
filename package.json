@@ -19,7 +19,9 @@
     "configuration": {
       "title": "Where Was I?",
       "properties": {
-        "whereWasI.autoSave": { "type": "boolean", "default": true, "description": "Automatically save your last edit location while working." }
+        "whereWasI.autoSave": { "type": "boolean", "default": true, "description": "Automatically save your last edit location while working." },
+        "whereWasI.autoShow": { "type": "boolean", "default": true, "description": "Show the resume card when reopening a project after a break." },
+        "whereWasI.breakMinutes": { "type": "number", "default": 120, "minimum": 0, "description": "Minutes away before showing the resume card. Set to 0 to show it on every reopen." }
       }
     },
     "commands": [

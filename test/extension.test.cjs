@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
 
-test('manual save survives reactivation, separates branches, navigates, and deletes', async () => {
+test('manual save survives reactivation, separates branches, navigates, and deletes', async t => {
   const commands = new Map();
   const data = new Map();
   const panels = [];
@@ -36,6 +36,7 @@ test('manual save survives reactivation, separates branches, navigates, and dele
     },
     window: {
       onDidChangeWindowState: () => disposable,
+      onDidChangeTextEditorSelection: () => disposable,
       activeTextEditor: { document: { uri: uri('/project/src/main.ts') }, selection: { active: new Position(8, 3) } },
       onDidChangeActiveTextEditor: callback => { editorListener = callback; return disposable; },
       showInputBox: async () => note,
@@ -52,8 +53,9 @@ test('manual save survives reactivation, separates branches, navigates, and dele
   };
   const originalLoad = Module._load;
   Module._load = function (id, ...args) { return id === 'vscode' ? vscode : originalLoad.call(this, id, ...args); };
-  let activate;
-  try { ({ activate } = require('../dist/extension')); } finally { Module._load = originalLoad; }
+  let activate, deactivate;
+  try { ({ activate, deactivate } = require('../dist/extension')); } finally { Module._load = originalLoad; }
+  t.after(() => deactivate());
   const context = () => ({ subscriptions: [], globalState: {
     get: (key, fallback) => data.has(key) ? structuredClone(data.get(key)) : fallback,
     update: async (key, value) => value === undefined ? data.delete(key) : data.set(key, structuredClone(value))
@@ -69,6 +71,7 @@ test('manual save survives reactivation, separates branches, navigates, and dele
   assert.match(panels.at(-1).webview.html, /Finish &lt;parser&gt;/);
   assert.doesNotMatch(JSON.stringify(data.get('places.v1')), /\.env/);
 
+  await deactivate();
   await activate(context());
   await commands.get('whereWasI.open')();
   assert.match(panels.at(-1).webview.html, /Finish &lt;parser&gt;/);

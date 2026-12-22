@@ -24,6 +24,12 @@ export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 }
 
+export function shouldShowOnReturn(savedAt: string, lastActive: number | undefined, now: number, breakMinutes: number): boolean {
+  const previous = lastActive ?? Date.parse(savedAt);
+  return Number.isFinite(previous) && Number.isFinite(breakMinutes) && breakMinutes >= 0 &&
+    now >= previous && now - previous >= breakMinutes * 60_000;
+}
+
 export function isPlace(value: unknown): value is Place {
   if (!value || typeof value !== 'object') return false;
   const p = value as Place;
