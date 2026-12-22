@@ -1,0 +1,28 @@
+{
+  "name": "where-was-i",
+  "displayName": "Where Was I?",
+  "description": "Save your place and return to your work with a short, local resume card.",
+  "version": "0.1.0",
+  "private": true,
+  "engines": { "vscode": "^1.96.0" },
+  "categories": ["Other"],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p .",
+    "check": "tsc -p . --noEmit",
+    "test": "npm run compile && node --test test/*.test.cjs",
+    "vscode:prepublish": "npm run compile"
+  },
+  "contributes": {
+    "commands": [
+      { "command": "whereWasI.save", "title": "Where Was I: Save My Place" },
+      { "command": "whereWasI.open", "title": "Where Was I: Open Resume Card" }
+    ]
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "1.96.0",
+    "typescript": "~5.7.3"
+  }
+}
