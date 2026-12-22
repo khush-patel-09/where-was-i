@@ -1,14 +1,14 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { allowedPath, replacePlace, escapeHtml, isPlace } = require('../dist/model');
+const { allowedPath, appendPlace, escapeHtml, isPlace } = require('../dist/model');
 
 const place = { project: 'file:///project', branch: 'main', note: 'Continue tests', savedAt: '2026-12-22T12:00:00Z', changedFiles: ['src/main.ts'], location: { path: 'src/main.ts', line: 4, character: 2 } };
 
-test('saves replace only the matching project and branch', () => {
+test('history changes only the matching project and branch', () => {
   const otherBranch = { ...place, branch: 'feature' };
   const otherProject = { ...place, project: 'file:///other' };
   const replacement = { ...place, note: 'Updated goal' };
-  assert.deepEqual(replacePlace([place, otherBranch, otherProject], replacement), [otherBranch, otherProject, replacement]);
+  assert.deepEqual(appendPlace([place, otherBranch, otherProject], replacement), [otherBranch, otherProject, place, replacement]);
 });
 
 test('credential locations and traversal never enter a snapshot', () => {

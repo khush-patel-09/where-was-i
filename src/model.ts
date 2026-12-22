@@ -1,4 +1,7 @@
 export interface Place {
+  id?: string;
+  createdAt?: string;
+  done?: boolean;
   project: string;
   branch: string;
   note: string;
@@ -16,8 +19,20 @@ export function allowedPath(value: string): boolean {
     !/\.(pem|key|p12|pfx)$/i.test(value);
 }
 
-export function replacePlace(places: Place[], place: Place): Place[] {
-  return [...places.filter(p => p.project !== place.project || p.branch !== place.branch), place];
+export function latestPlace(places: Place[], project: string, branch: string): Place | undefined {
+  const latest = [...places].reverse().find(p => p.project === project && p.branch === branch);
+  return latest?.done ? undefined : latest;
+}
+
+export function appendPlace(places: Place[], place: Place): Place[] {
+  const sameBranch = (p: Place): boolean => p.project === place.project && p.branch === place.branch;
+  const history = places.filter(sameBranch);
+  const previous = history[history.length - 1];
+  const elapsed = previous ? Date.parse(place.savedAt) - Date.parse(previous.createdAt ?? previous.savedAt) : Infinity;
+  if (place.source === 'auto' && previous?.source === 'auto' && !previous.done && elapsed >= 0 && elapsed < 60_000) {
+    history[history.length - 1] = { ...place, id: previous.id, createdAt: previous.createdAt ?? previous.savedAt };
+  } else history.push(place);
+  return [...places.filter(p => !sameBranch(p)), ...history.slice(-10)];
 }
 
 export function escapeHtml(value: string): string {
@@ -34,6 +49,9 @@ export function isPlace(value: unknown): value is Place {
   if (!value || typeof value !== 'object') return false;
   const p = value as Place;
   return typeof p.project === 'string' && typeof p.branch === 'string' && typeof p.note === 'string' &&
+    (p.id === undefined || (typeof p.id === 'string' && p.id.length > 0)) &&
+    (p.createdAt === undefined || (typeof p.createdAt === 'string' && Number.isFinite(Date.parse(p.createdAt)))) &&
+    (p.done === undefined || typeof p.done === 'boolean') &&
     typeof p.savedAt === 'string' && Number.isFinite(Date.parse(p.savedAt)) &&
     (p.source === undefined || p.source === 'manual' || p.source === 'auto') &&
     (p.locationKind === undefined || p.locationKind === 'cursor' || p.locationKind === 'edit') &&

@@ -14,9 +14,9 @@ test('autosave batches edits, preserves the note, and stores only the edit locat
   assert.equal(h.places()[0].location.line, 3);
   t.mock.timers.tick(1500);
   await h.command('open');
-  assert.equal(h.places()[0].location.line, 16);
-  assert.equal(h.places()[0].note, 'Finish the parser');
-  assert.equal(h.places()[0].source, 'auto');
+  assert.equal(h.places().at(-1).location.line, 16);
+  assert.equal(h.places().at(-1).note, 'Finish the parser');
+  assert.equal(h.places().at(-1).source, 'auto');
   assert.equal(h.panels.length, cards + 1, 'only the explicit Open command displays a card');
   assert.doesNotMatch(JSON.stringify(h.places()), /test edit/);
   await h.stop();
@@ -62,4 +62,16 @@ test('delete all cancels pending autosaves instead of recreating deleted data', 
   t.mock.timers.tick(1500);
   await h.stop();
   assert.equal(h.data.size, 0);
+});
+
+test('a manual save consumes older queued edits without creating a stale autosave afterward', async () => {
+  const h = host();
+  await h.start();
+  h.edit(21);
+  h.inputs.push('Manual checkpoint includes this edit');
+  await h.command('save');
+  await h.stop();
+  assert.equal(h.places().length, 1);
+  assert.equal(h.places()[0].source, 'manual');
+  assert.equal(h.places()[0].location.line, 21);
 });

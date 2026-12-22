@@ -2,9 +2,9 @@
 
 Each milestone is a separate reviewable commit. Major scope and architecture changes need the owner's approval.
 
-1. TypeScript extension scaffold and development commands.
-2. Manual save and resume: optional note, project/branch isolation, file position, local card and navigation.
-3. Autosave, return after a configurable break, last ten saves, history and deletion.
+1. Complete: TypeScript extension scaffold and development commands.
+2. Complete: manual save and resume. Owner verified the save/restart smoke test.
+3. Implemented: autosave, return after a configurable break, last ten checkpoints per project/branch, history and deletion. Automated coverage is in place; real-host acceptance of these new features remains to be done.
 4. Failure capture, privacy verification and installable packaging.
 5. AI integration after the prototype (explicitly requested by the owner): suggested goal and next step. Choose the provider and payload together before implementation. Off by default; disclose exactly what leaves the computer and who receives it, with explicit opt-in. The core resume flow must work offline without AI.
 

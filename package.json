@@ -27,6 +27,7 @@
     "commands": [
       { "command": "whereWasI.save", "title": "Where Was I: Save My Place" },
       { "command": "whereWasI.open", "title": "Where Was I: Open Resume Card" },
+      { "command": "whereWasI.history", "title": "Where Was I: View History" },
       { "command": "whereWasI.deleteAll", "title": "Where Was I: Delete All Saved Data" }
     ]
   },
